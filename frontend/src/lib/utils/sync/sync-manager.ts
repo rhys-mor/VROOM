@@ -27,6 +27,7 @@ import {
 	markExpenseAsSynced,
 	markExpenseNeedsAttention,
 	removeOfflineExpense,
+	settleQueuedChange,
 	offlineExpenseToBackend,
 	savePendingPhotos,
 	type OfflineExpense
@@ -160,6 +161,7 @@ type SingleSyncResult = {
 	serverId?: string;
 	userMessage?: string;
 	dropped?: string;
+	serverUpdatedAt?: string;
 };
 
 const NO_ACCESS_REASON = "You no longer have access to this expense, so the change wasn't kept.";
@@ -200,19 +202,28 @@ function inSendOrder(expenses: OfflineExpense[]): OfflineExpense[] {
 	return [...expenses].sort((a, b) => SEND_ORDER[a.op ?? 'create'] - SEND_ORDER[b.op ?? 'create']);
 }
 
-function sendChange(change: OfflineExpense, expectedUpdatedAt: string | undefined) {
+async function sendChange(
+	change: OfflineExpense,
+	expectedUpdatedAt: string | undefined
+): Promise<string | undefined> {
 	const path = `/expenses/${encodeURIComponent(change.serverId ?? '')}`;
 	if (change.op === 'delete') {
 		const query = expectedUpdatedAt
 			? `?expectedUpdatedAt=${encodeURIComponent(expectedUpdatedAt)}`
 			: '';
-		return apiClient.delete(`${path}${query}`);
+		await apiClient.delete(`${path}${query}`);
+		return undefined;
 	}
-	return apiClient.put<BackendExpenseResponse>(path, {
+	const saved = await apiClient.put<BackendExpenseResponse>(path, {
 		...offlineExpenseToBackend(change, { clearEmptyFields: true }),
 		...(expectedUpdatedAt && { expectedUpdatedAt }),
 		timeZone: userTimeZone()
 	});
+	return saved?.updatedAt;
+}
+
+function currentEntry(change: OfflineExpense): OfflineExpense | undefined {
+	return loadOfflineExpenses().find(entry => entry.id === change.id && !entry.synced);
 }
 
 function conflictWith(local: OfflineExpense, server: BackendExpenseResponse): SyncConflict {
@@ -343,7 +354,7 @@ class SyncManager {
 
 			if (syncResult.success) {
 				result.synced++;
-				await markExpenseAsSynced(expense.id, syncResult.serverId);
+				await this.markSent(expense, syncResult);
 				if (!expense.op) {
 					rememberSynced({
 						...expense,
@@ -396,8 +407,8 @@ class SyncManager {
 
 	private async sendQueuedChange(change: OfflineExpense): Promise<SingleSyncResult> {
 		try {
-			await sendChange(change, change.baseUpdatedAt);
-			return { success: true, serverId: change.serverId };
+			const serverUpdatedAt = await sendChange(change, change.baseUpdatedAt);
+			return { success: true, serverId: change.serverId, serverUpdatedAt };
 		} catch (error) {
 			if (statusOf(error) === 409) return this.changeConflict(change);
 			return settleFailedChange(change, error);
@@ -413,6 +424,11 @@ class SyncManager {
 		} catch (error) {
 			return settleFailedChange(change, error);
 		}
+	}
+
+	private markSent(expense: OfflineExpense, result: SingleSyncResult): Promise<boolean> {
+		if (expense.op) return settleQueuedChange(expense, result.serverUpdatedAt);
+		return markExpenseAsSynced(expense.id, result.serverId);
 	}
 
 	private async dropChange(change: OfflineExpense, reason: string): Promise<void> {
@@ -510,7 +526,7 @@ class SyncManager {
 		try {
 			const result = await this.syncSingleExpense(expense);
 			if (result.success) {
-				await markExpenseAsSynced(expense.id, result.serverId);
+				await this.markSent(expense, result);
 				if (!expense.op) {
 					rememberSynced({ ...expense, ...(result.serverId && { serverId: result.serverId }) });
 				}
@@ -583,12 +599,22 @@ class SyncManager {
 		conflict: SyncConflict,
 		resolution: 'keep_local' | 'keep_server'
 	): Promise<boolean> {
-		const change = conflict.localExpense;
+		await refreshOfflineQueue();
+		const change = currentEntry(conflict.localExpense);
+		if (!change) return true;
+		if (resolution === 'keep_server') {
+			await settleQueuedChange(conflict.localExpense, conflict.serverExpense.updatedAt);
+			return true;
+		}
+		let serverUpdatedAt: string | undefined;
 		try {
-			if (resolution === 'keep_local') await sendChange(change, conflict.serverExpense.updatedAt);
+			serverUpdatedAt = await sendChange(change, conflict.serverExpense.updatedAt);
 		} catch (error) {
 			if (import.meta.env.DEV) console.error('Failed to resolve conflict:', error);
-			if (statusOf(error) === 409) return false;
+			if (statusOf(error) === 409) {
+				await this.refreshConflict(conflict, change);
+				return false;
+			}
 			const settled = settleFailedChange(change, error);
 			if (settled.dropped) {
 				await this.dropChange(change, settled.dropped);
@@ -603,8 +629,16 @@ class SyncManager {
 				return true;
 			}
 		}
-		await markExpenseAsSynced(change.id);
+		await settleQueuedChange(change, serverUpdatedAt);
 		return true;
+	}
+
+	private async refreshConflict(stale: SyncConflict, change: OfflineExpense): Promise<void> {
+		const fresh = await this.changeConflict(change);
+		if (!fresh.conflict) return;
+		syncConflicts.current = syncConflicts.current.map(conflict =>
+			conflict.id === stale.id ? fresh.conflict! : conflict
+		);
 	}
 
 	setupAutoSync(): void {

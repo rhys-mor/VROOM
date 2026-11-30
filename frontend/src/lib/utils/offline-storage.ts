@@ -43,13 +43,22 @@ export interface OfflineExpense {
 	version?: string;
 	op?: QueuedChange;
 	baseUpdatedAt?: string;
+	revision?: number;
 }
 
 export type QueuedChange = 'update' | 'delete';
 
 export type QueuedExpenseValues = Omit<
 	OfflineExpense,
-	'id' | 'clientId' | 'timestamp' | 'synced' | 'version' | 'op' | 'baseUpdatedAt' | 'serverId'
+	| 'id'
+	| 'clientId'
+	| 'timestamp'
+	| 'synced'
+	| 'version'
+	| 'op'
+	| 'baseUpdatedAt'
+	| 'serverId'
+	| 'revision'
 >;
 
 export function offlineExpenseToBackend(
@@ -455,11 +464,25 @@ export function queueExpenseChange(
 			baseUpdatedAt: earlier?.baseUpdatedAt ?? target.updatedAt,
 			timestamp: earlier?.timestamp ?? Date.now(),
 			synced: false,
-			version: OFFLINE_STORAGE_VERSION
+			version: OFFLINE_STORAGE_VERSION,
+			revision: (earlier?.revision ?? 0) + 1
 		};
 		if (!earlier) return [...expenses, entry];
 		return expenses.map(existing => (existing === earlier ? entry : existing));
 	}, owner);
+}
+
+export function settleQueuedChange(
+	sent: OfflineExpense,
+	serverUpdatedAt: string | undefined
+): Promise<boolean> {
+	return changeQueue(expenses =>
+		expenses.map(entry => {
+			if (entry.id !== sent.id) return entry;
+			if ((entry.revision ?? 0) === (sent.revision ?? 0)) return { ...entry, synced: true };
+			return serverUpdatedAt ? { ...entry, baseUpdatedAt: serverUpdatedAt } : entry;
+		})
+	);
 }
 
 function isEditableParked(expense: OfflineExpense): boolean {

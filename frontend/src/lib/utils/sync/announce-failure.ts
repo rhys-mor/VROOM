@@ -36,11 +36,11 @@ export function announceSaveFailure(
 
 export function announceDroppedChange(entry: OfflineExpense, reason: string): void {
 	if (!browser) return;
-	const what = entry.op === 'delete' ? 'deleting' : 'your edit to';
+	const what = entry.op === 'delete' ? 'delete' : 'save your edit to';
 	appStore.addNotification({
 		type: 'error',
 		urgent: true,
-		message: `We couldn't save ${what} ${formatCurrency(entry.amount)} ${getCategoryLabel(entry.category)} on ${formatDate(entry.date)}`,
+		message: `We couldn't ${what} ${formatCurrency(entry.amount)} ${getCategoryLabel(entry.category)} on ${formatDate(entry.date)}`,
 		description: reason,
 		toastId: toastId(entry.id),
 		duration: Number.POSITIVE_INFINITY

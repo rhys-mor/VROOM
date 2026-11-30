@@ -98,9 +98,13 @@ IndexedDB is missing or won't open, the queue stays in localStorage as before.
 The outbox also holds changes to expenses that already synced: an entry with `op: 'update'` or
 `op: 'delete'`, the expense's `serverId`, and `baseUpdatedAt`, the `updatedAt` the user last saw.
 `queueExpenseChange()` keeps one such entry per expense: a later edit replaces the values, a delete
-replaces an edit, and the first `baseUpdatedAt` is kept. Sync sends new expenses first, then edits,
-then deletes, each with `expectedUpdatedAt` set to `baseUpdatedAt` (see the stale-write check in
-`APIConventions.md`):
+replaces an edit, the first `baseUpdatedAt` is kept, and `revision` goes up by one. For each car,
+sync sends new expenses first, then edits, then deletes (cars sync in parallel), each with
+`expectedUpdatedAt` set to `baseUpdatedAt` (see the stale-write check in `APIConventions.md`). When
+the server accepts a change, `settleQueuedChange()` clears the entry only if its `revision` is still
+the one sent. A change queued while it was in flight stays, with `baseUpdatedAt` moved to the
+server's new `updatedAt`, so it doesn't conflict with the user's own edit. Settling a conflict
+re-reads the entry first, so it sends the latest values:
 
 | Server answer | What sync does |
 |---|---|

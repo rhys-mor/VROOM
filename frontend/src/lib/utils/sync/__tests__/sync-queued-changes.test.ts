@@ -203,7 +203,38 @@ describe('syncing queued changes', () => {
 		await syncManager.syncAll();
 
 		expect(storage.loadOfflineExpenses()).toEqual([]);
-		expect(appStore.notifications[0]?.message).toContain('deleting');
+		expect(appStore.notifications[0]?.message).toContain("We couldn't delete");
+	}, MODULE_LOAD_TIMEOUT_MS);
+});
+
+describe('a change queued while an earlier one is being sent', () => {
+	function holdPut() {
+		let release: () => void = () => undefined;
+		const held = new Promise<void>(resolve => (release = resolve));
+		mockFetch.mockImplementation(async (_url: string, init?: { method?: string }) => {
+			if (init?.method === 'PUT') {
+				await held;
+				return respond(200, { ...serverRow, updatedAt: SERVER_NOW });
+			}
+			return respond(200, init?.method === 'GET' ? [] : { id: 'server-new' });
+		});
+		return () => release();
+	}
+
+	it('stays queued, against the version the server just saved', async () => {
+		const release = holdPut();
+		const { storage, syncManager } = await openApp();
+		await storage.queueExpenseChange('update', target, values(41));
+
+		const syncing = syncManager.syncAll();
+		await vi.waitFor(() => expect(calls()).toEqual(['PUT /expenses/exp-1']));
+		await storage.queueExpenseChange('delete', target, values(41));
+		release();
+		await syncing;
+
+		const [left, ...rest] = storage.getPendingExpenses();
+		expect(rest).toEqual([]);
+		expect(left).toMatchObject({ op: 'delete', baseUpdatedAt: SERVER_NOW });
 	}, MODULE_LOAD_TIMEOUT_MS);
 });
 
@@ -239,12 +270,38 @@ describe('settling a conflict on a queued change', () => {
 		expect(storage.getPendingExpenses()).toEqual([]);
 	}, MODULE_LOAD_TIMEOUT_MS);
 
-	it('a server copy that changed again leaves the conflict open', async () => {
-		const { storage, syncManager, conflict } = await conflicted();
-		serve({ 'PUT /expenses/exp-1': [{ method: 'PUT', status: 409 }] });
+	it('a server copy that changed again leaves the conflict open, showing the newer copy', async () => {
+		const { storage, syncManager, syncConflicts, conflict } = await conflicted();
+		const newer = '2026-01-03T10:00:00.000Z';
+		serve({
+			'PUT /expenses/exp-1': [{ method: 'PUT', status: 409 }],
+			'GET /expenses/exp-1': [{ method: 'GET', status: 200, data: { ...serverRow, updatedAt: newer } }]
+		});
 
 		expect(await syncManager.resolveConflict(conflict, 'keep_local')).toBe(false);
 
 		expect(storage.getPendingExpenses()).toHaveLength(1);
+		expect(syncConflicts.current.map(c => c.serverExpense.updatedAt)).toEqual([newer]);
+	}, MODULE_LOAD_TIMEOUT_MS);
+
+	it('keeping mine sends the latest edit, even one made after the conflict appeared', async () => {
+		const { storage, syncManager, conflict } = await conflicted();
+		await storage.queueExpenseChange('update', target, values(43));
+
+		expect(await syncManager.resolveConflict(conflict, 'keep_local')).toBe(true);
+
+		expect(sentBody('PUT')).toMatchObject({ expenseAmount: 43, expectedUpdatedAt: SERVER_NOW });
+		expect(storage.getPendingExpenses()).toEqual([]);
+	}, MODULE_LOAD_TIMEOUT_MS);
+
+	it('keeping the server copy still sends an edit made after the conflict appeared, against that copy', async () => {
+		const { storage, syncManager, conflict } = await conflicted();
+		await storage.queueExpenseChange('update', target, values(43));
+
+		expect(await syncManager.resolveConflict(conflict, 'keep_server')).toBe(true);
+
+		expect(storage.getPendingExpenses()).toEqual([
+			expect.objectContaining({ amount: 43, baseUpdatedAt: SERVER_NOW })
+		]);
 	}, MODULE_LOAD_TIMEOUT_MS);
 });
