@@ -1,6 +1,6 @@
 import { test, expect, type Locator, type Page, type TestInfo } from '@playwright/test';
 import { scanA11y } from './support/axe';
-import { addSessionCookie, mockApi } from './support/mock-api';
+import { addSessionCookie, fulfillData, mockApi } from './support/mock-api';
 import { THEME_REGISTRY, DEFAULT_THEME_ID } from '../src/lib/theme/theme-registry';
 
 const PREVIEW = process.env['E2E_TARGET'] === 'preview';
@@ -152,6 +152,71 @@ test.describe('Responsive layout', () => {
 		await expect(more.getByRole('link', { name: 'Insurance' })).toBeVisible();
 		await page.keyboard.press('Escape');
 		await expect(more).toBeHidden();
+	});
+});
+
+test.describe('Choosing the assistant provider on a phone', () => {
+	const assistant = (id: string, displayName: string, createdAt: string) => ({
+		id,
+		domain: 'llm',
+		providerType: 'anthropic',
+		displayName,
+		status: 'active',
+		config: { model: 'claude-3-5-sonnet-latest' },
+		createdAt
+	});
+
+	test('the confirmation toast leaves the provider it names in view', async ({
+		page,
+		context
+	}) => {
+		await addSessionCookie(context);
+		await mockApi(page);
+		await page.route(
+			url => url.pathname === '/api/v1/providers',
+			route =>
+				fulfillData(
+					route,
+					new URL(route.request().url()).searchParams.get('domain') === 'llm'
+						? [
+								assistant('llm-old', 'Work Claude', '2026-01-01T00:00:00.000Z'),
+								assistant('llm-new', 'Home Claude', '2026-02-01T00:00:00.000Z')
+							]
+						: []
+				)
+		);
+		await page.route(
+			url => url.pathname === '/api/v1/providers/catalog',
+			route => fulfillData(route, [])
+		);
+		await page.setViewportSize({ width: 375, height: 667 });
+		await page.goto('/settings/ai');
+
+		const row = page.getByTestId('llm-provider-row').filter({ hasText: 'Home Claude' });
+		await row.evaluate(el => {
+			const bar = document.querySelector('nav[aria-label="Main"]')?.getBoundingClientRect();
+			const bottom = bar && bar.top > 0 ? bar.top : window.innerHeight;
+			window.scrollBy(0, el.getBoundingClientRect().bottom - bottom);
+		});
+		await row.getByRole('button', { name: 'Use for the assistant' }).click();
+		const toast = page.locator('[data-sonner-toast]').filter({
+			hasText: 'The assistant now uses Home Claude.'
+		});
+		await expect(toast).toBeVisible();
+		await expect(row).toContainText('Used for the assistant');
+		await expect(toast).toHaveCount(1);
+
+		const overlap = await page.evaluate(() => {
+			const toastBox = document.querySelector('[data-sonner-toast]')!.getBoundingClientRect();
+			const rowBox = [...document.querySelectorAll('[data-testid="llm-provider-row"]')]
+				.find(el => el.textContent?.includes('Home Claude'))!
+				.getBoundingClientRect();
+			const width = Math.min(toastBox.right, rowBox.right) - Math.max(toastBox.left, rowBox.left);
+			const height =
+				Math.min(toastBox.bottom, rowBox.bottom) - Math.max(toastBox.top, rowBox.top);
+			return Math.max(0, width) * Math.max(0, height);
+		});
+		expect(overlap, 'the toast covers part of the provider row it names').toBe(0);
 	});
 });
 
