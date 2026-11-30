@@ -18,7 +18,7 @@
 		"/insurance/[id]/terms/new": 185,
 		"/insurance/[id]/terms/[termId]/edit": 185,
 		"/privacypolicy": 127,
-		"/profile": 152,
+		"/profile": 153,
 		"/reminders": 205,
 		"/settings": 199,
 		"/settings/ai": 186,
